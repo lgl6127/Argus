@@ -6,6 +6,7 @@
 
 # --- IDE ---
 .idea/
+.workbuddy
 *.iml
 *.iws
 *.ipr
@@ -23,6 +24,7 @@
 /.nb-gradle/
 /.agent
 /.claude
+/.workbuddy/
 /.shared
 /card-shwocase
 /.qoder
