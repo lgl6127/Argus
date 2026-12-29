@@ -94,6 +94,59 @@
         where id = #{userId}
     </select>
 
+    <select id="countActiveGroupsByName" resultType="long">
+        select count(1)
+        from groups
+        where status = 'ACTIVE'
+          and group_name = #{groupName}
+    </select>
+
+    <select id="selectActiveGroupIdsByIds" resultType="long">
+        select id
+        from groups
+        where id in
+        <foreach collection="groupIds" item="groupId" open="(" separator="," close=")">
+            #{groupId}
+        </foreach>
+          and status = 'ACTIVE'
+    </select>
+
+    <select id="selectOwnerGroupIds" resultType="long">
+        select gm.group_id
+        from group_memberships gm
+                 inner join groups g on g.id = gm.group_id
+        where gm.user_id = #{userId}
+          and gm.role = #{ownerRole}
+          and g.status = 'ACTIVE'
+          and gm.group_id in
+        <foreach collection="groupIds" item="groupId" open="(" separator="," close=")">
+            #{groupId}
+        </foreach>
+    </select>
+
+    <update id="archiveGroups">
+        update groups
+        set status = 'ARCHIVED',
+            updated_at = now()
+        where status = 'ACTIVE'
+          and id in
+        <foreach collection="groupIds" item="groupId" open="(" separator="," close=")">
+            #{groupId}
+        </foreach>
+    </update>
+
+    <update id="cancelPendingInvitationsByGroupIds">
+        update group_invitations
+        set status = #{canceledStatus},
+            decided_at = now(),
+            updated_at = now()
+        where status = 'PENDING'
+          and group_id in
+        <foreach collection="groupIds" item="groupId" open="(" separator="," close=")">
+            #{groupId}
+        </foreach>
+    </update>
+
     <select id="insertGroupReturningId" resultType="long">
         insert into groups (
             group_code,
@@ -215,6 +268,7 @@
                  inner join groups g on g.id = gi.group_id
                  inner join users u on u.id = gi.invitee_user_id
         where gi.inviter_user_id = #{inviterUserId}
+          and g.status = 'ACTIVE'
         order by gi.created_at desc
     </select>
 

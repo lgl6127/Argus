@@ -2,6 +2,7 @@ package com.argus.rag.group.service;
 
 import com.argus.rag.auth.CurrentUserService;
 import com.argus.rag.common.enums.GroupInvitationStatus;
+import com.argus.rag.common.enums.GroupJoinRequestStatus;
 import com.argus.rag.common.enums.GroupRole;
 import com.argus.rag.common.enums.GroupStatus;
 import com.argus.rag.common.exception.BusinessException;
@@ -13,11 +14,14 @@ import com.argus.rag.group.model.dto.CreateInvitationRequest;
 import com.argus.rag.group.model.vo.GroupMemberResponse;
 import com.argus.rag.group.model.vo.MySentInvitationResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -29,6 +33,8 @@ public class GroupManagementService {
 
     private static final int MAX_GROUP_NAME_LENGTH = 128;
     private static final int MAX_GROUP_DESCRIPTION_LENGTH = 512;
+    private static final int MAX_DELETE_BATCH_SIZE = 100;
+    private static final String GROUP_NAME_DUPLICATE_MESSAGE = "小组名称已存在，请更换名称";
     private final GroupMembershipMapper groupMembershipMapper;
     private final GroupJoinRequestMapper groupJoinRequestMapper;
     private final GroupMembershipService groupMembershipService;
@@ -46,19 +52,26 @@ public class GroupManagementService {
         this.currentUserService = currentUserService;
     }
 
-    /** 创建新群组，创建者自动成为 OWNER */
+    /** 创建新群组，创建者自动成为 OWNER；组名称在活跃群组内全局唯一 */
     @Transactional
     public Long createGroup(CreateGroupRequest createGroupRequest) {
         CurrentUserService.CurrentUser currentUser = currentUserService.requireBusinessUser();
         String groupName = requireGroupName(createGroupRequest.name());
+        rejectDuplicateGroupName(groupName);
         String description = normalizeDescription(createGroupRequest.description());
-        Long groupId = groupMembershipMapper.insertGroupReturningId(
-                buildGroupCode(),
-                groupName,
-                description,
-                currentUser.userId(),
-                GroupStatus.ACTIVE.name()
-        );
+        Long groupId;
+        try {
+            groupId = groupMembershipMapper.insertGroupReturningId(
+                    buildGroupCode(),
+                    groupName,
+                    description,
+                    currentUser.userId(),
+                    GroupStatus.ACTIVE.name()
+            );
+        } catch (DuplicateKeyException e) {
+            // 并发窗口内另一请求已插入同名活跃群组，由 uq_groups_active_name 部分唯一索引拦截
+            throw new BusinessException(GROUP_NAME_DUPLICATE_MESSAGE, e);
+        }
         groupMembershipMapper.insertMembership(groupId, currentUser.userId(), GroupRole.OWNER.name());
         log.info("创建群组成功: groupId={}, groupName={}, ownerUserId={}", groupId, groupName, currentUser.userId());
         return groupId;
@@ -167,6 +180,66 @@ public class GroupManagementService {
         log.info("退出群组: groupId={}, userId={}", requiredGroupId, currentUser.userId());
     }
 
+    /**
+     * 批量删除群组（软删除：归档为 ARCHIVED，仅 OWNER 可操作）。
+     * <p>
+     * 整批按“校验 → 归档 → 关联清理”三段式执行，每段一条批量 SQL，避免逐组往返数据库；
+     * 同一事务内任一步骤失败则整批回滚；归档同时将待处理邀请、待处理加入申请置为已取消，
+     * 避免产生孤立数据；成员关系与文档、问答等历史数据保留，归档群组对所有业务查询不可见。
+     */
+    @Transactional
+    public void deleteGroups(List<Long> groupIds) {
+        List<Long> distinctGroupIds = validateDeleteBatch(groupIds);
+        requireAllGroupsActive(distinctGroupIds);
+        requireAllGroupsOwned(distinctGroupIds);
+
+        int archived = groupMembershipMapper.archiveGroups(distinctGroupIds);
+        if (archived != distinctGroupIds.size()) {
+            // 并发场景下部分群组已被其他请求删除，乐观拦截后报错回滚整批
+            throw new BusinessException("小组不存在或已删除");
+        }
+
+        groupMembershipMapper.cancelPendingInvitationsByGroupIds(distinctGroupIds, GroupInvitationStatus.CANCELED.name());
+        groupJoinRequestMapper.cancelPendingJoinRequestsByGroupIds(distinctGroupIds, GroupJoinRequestStatus.CANCELED.name());
+        log.info("批量删除群组成功: count={}, groupIds={}", distinctGroupIds.size(), distinctGroupIds);
+    }
+
+    /** 校验删除批次：非空、ID 合法、去重、不超过单次上限 */
+    private List<Long> validateDeleteBatch(List<Long> groupIds) {
+        if (groupIds == null || groupIds.isEmpty()) {
+            throw new BusinessException("请选择要删除的小组");
+        }
+        List<Long> distinctGroupIds = groupIds.stream()
+                .map(id -> requirePositiveId(id, "groupId 非法"))
+                .distinct()
+                .toList();
+        if (distinctGroupIds.size() > MAX_DELETE_BATCH_SIZE) {
+            throw new BusinessException("单次最多删除 " + MAX_DELETE_BATCH_SIZE + " 个小组");
+        }
+        return distinctGroupIds;
+    }
+
+    /** 批量存在性校验：一次查出实际存在的活跃群组，与入参差集非空则报错 */
+    private void requireAllGroupsActive(List<Long> groupIds) {
+        Set<Long> activeIds = new HashSet<>(groupMembershipMapper.selectActiveGroupIdsByIds(groupIds));
+        List<Long> missingIds = groupIds.stream()
+                .filter(id -> !activeIds.contains(id))
+                .toList();
+        if (!missingIds.isEmpty()) {
+            throw new BusinessException("小组不存在或已删除: " + missingIds);
+        }
+    }
+
+    /** 批量 OWNER 权限校验：当前用户必须在全部待删群组中拥有 OWNER 角色，否则整批拒绝 */
+    private void requireAllGroupsOwned(List<Long> groupIds) {
+        CurrentUserService.CurrentUser currentUser = currentUserService.requireBusinessUser();
+        Set<Long> ownedIds = new HashSet<>(groupMembershipMapper.selectOwnerGroupIds(
+                currentUser.userId(), groupIds, GroupRole.OWNER.name()));
+        if (!ownedIds.containsAll(groupIds)) {
+            throw new BusinessException("无权删除小组，仅 OWNER 可删除");
+        }
+    }
+
     private void rejectDuplicateInvitationTarget(Long groupId, Long inviteeUserId) {
         rejectExistingMembership(groupId, inviteeUserId);
         if (hasRows(groupMembershipMapper.countPendingInvitation(groupId, inviteeUserId))) {
@@ -238,9 +311,17 @@ public class GroupManagementService {
         return trimmedName;
     }
 
+    /** 重名校验：名称在活跃群组（ACTIVE）内全局唯一，归档后名称可复用 */
+    private void rejectDuplicateGroupName(String groupName) {
+        if (hasRows(groupMembershipMapper.countActiveGroupsByName(groupName))) {
+            throw new BusinessException(GROUP_NAME_DUPLICATE_MESSAGE);
+        }
+    }
+
     private String normalizeDescription(String description) {
         if (!StringUtils.hasText(description)) {
-            return null;
+            // groups.description 为 NOT NULL 列，空描述归一化为空字符串，避免显式插入 NULL 违反约束
+            return "";
         }
         String trimmedDescription = description.trim();
         if (trimmedDescription.length() > MAX_GROUP_DESCRIPTION_LENGTH) {
