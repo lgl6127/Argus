@@ -6,7 +6,6 @@
 
 # --- IDE ---
 .idea/
-.workbuddy
 *.iml
 *.iws
 *.ipr
