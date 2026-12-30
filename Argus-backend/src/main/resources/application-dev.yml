@@ -22,12 +22,17 @@ spring:
       chat: dashscope
       embedding: openai
     dashscope:
-      api-key: ${DASHSCOPE_API_KEY:sk-ws-H.EPHEEEM.V532.MEYCIQCrE7JJ4fB-W-C8ZdiVx4xrVlGucZJ0KrgVc8wql6PweAIhAIXAWRX2SYBXB2yIvORX6njC93PsHa-pwRODkWA2BxqN}
+      api-key: ${DASHSCOPE_API_KEY:sk-ws-H.DMMPIMLM.fcCS.MEYCIQCYC8jESfOVVJjdPD6RFfwDZudX1Y9CJCnbGqNpSbGsmwIhANNE1UwSLa0Zc8P1sK-WZHXi8Ucidd4Yv_bKPV46F7v4}
       chat:
         options:
-          model: glm-5.2
+          model: glm-5.4
+          # glm-5.4 即使纯文本输入也必须走多模态端点 /api/v1/services/aigc/multimodal-generation/generation，
+          # 否则 DashScope 返回 400 InvalidParameter: url error；Spring AI Alibaba 通过 multi-model 切换端点。
+          multi-model: true
+          # 思考模型需显式开启，避免被服务端拒绝。
+          enable-thinking: true
     openai:
-      api-key: ${OPENAI_API_KEY:sk-ws-H.EPHEEEM.V532.MEYCIQCrE7JJ4fB-W-C8ZdiVx4xrVlGucZJ0KrgVc8wql6PweAIhAIXAWRX2SYBXB2yIvORX6njC93PsHa-pwRODkWA2BxqN}
+      api-key: ${OPENAI_API_KEY:sk-ws-H.DMMPIMLM.fcCS.MEYCIQCYC8jESfOVVJjdPD6RFfwDZudX1Y9CJCnbGqNpSbGsmwIhANNE1UwSLa0Zc8P1sK-WZHXi8Ucidd4Yv_bKPV46F7v4}
       base-url: ${OPENAI_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode}
       embedding:
         options:
